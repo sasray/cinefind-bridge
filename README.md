@@ -102,4 +102,6 @@ accessible. No host port needs to be published.
 The app needs internet access **outbound** to `cinefindpro.com`/CineFind Cloud
 and local network access to each configured service. If you move the app or
 lose its `/data` volume, create a new pairing code and pair it again. Never
-share the `/data/config.json` file because it contains the device token.
+share the `/data/config.json` file because it contains the device token. Pairing data is written
+to a private temporary file and atomically replaced, so a failed update leaves
+the previous pairing record intact. Keep the entire `/data` volume private.
