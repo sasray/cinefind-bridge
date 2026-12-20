@@ -66,6 +66,62 @@ class BridgeConfigTests(unittest.TestCase):
             finally:
                 bridge.CONFIG_PATH = original
 
+    def test_token_is_private_before_atomic_replace(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config_path = Path(temp) / "config.json"
+            original_replace = Path.replace
+            original_chmod = Path.chmod
+            observed = []
+
+            def inspect_replace(temporary, destination):
+                observed.append(temporary.stat().st_mode & 0o777)
+                self.assertEqual(destination, config_path)
+                return original_replace(temporary, destination)
+
+            def inspect_chmod(path, mode):
+                # If the implementation changes permissions after writing,
+                # the file must already be private before that chmod.
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                return original_chmod(path, mode)
+
+            with (
+                patch.object(bridge, "CONFIG_PATH", config_path),
+                patch.object(Path, "replace", inspect_replace),
+                patch.object(Path, "chmod", inspect_chmod),
+            ):
+                previous_umask = os.umask(0)
+                try:
+                    bridge.save_paired_device("https://example.test/bridge", "device-id", "x" * 40)
+                finally:
+                    os.umask(previous_umask)
+            self.assertEqual(observed, [0o600])
+            self.assertEqual(list(Path(temp).iterdir()), [config_path])
+
+    def test_pairing_write_does_not_follow_stale_temp_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            config_path = directory / "config.json"
+            unrelated = directory / "unrelated.txt"
+            unrelated.write_text("unchanged", encoding="utf-8")
+            stale = directory / "config.tmp"
+            stale.symlink_to(unrelated)
+            with patch.object(bridge, "CONFIG_PATH", config_path):
+                bridge.save_paired_device("https://example.test/bridge", "device-id", "x" * 40)
+                self.assertEqual(bridge.load_paired_device()["device_token"], "x" * 40)
+            self.assertEqual(unrelated.read_text(encoding="utf-8"), "unchanged")
+            self.assertTrue(stale.is_symlink())
+
+    def test_failed_pairing_replace_preserves_existing_token_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            config_path = Path(temp) / "config.json"
+            with patch.object(bridge, "CONFIG_PATH", config_path):
+                bridge.save_paired_device("https://example.test/bridge", "device-id", "x" * 40)
+                with patch.object(Path, "replace", side_effect=OSError("simulated failure")):
+                    with self.assertRaisesRegex(bridge.BridgeError, "pairing data"):
+                        bridge.save_paired_device("https://example.test/bridge", "new-id", "y" * 40)
+                self.assertEqual(bridge.load_paired_device()["device_token"], "x" * 40)
+            self.assertEqual(list(Path(temp).iterdir()), [config_path])
+
     def test_clears_rejected_device_token_for_repairing(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             original = bridge.CONFIG_PATH

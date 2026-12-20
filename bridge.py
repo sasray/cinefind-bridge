@@ -13,6 +13,7 @@ import os
 import signal
 import socket
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -119,16 +120,34 @@ def load_paired_device() -> dict[str, str] | None:
 
 
 def save_paired_device(endpoint: str, device_id: str, device_token: str) -> None:
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    temporary = CONFIG_PATH.with_suffix(".tmp")
-    temporary.write_text(json.dumps({
-        "device_id": device_id,
-        "device_token": device_token,
-        "endpoint": endpoint,
-    }, separators=(",", ":")), encoding="utf-8")
-    temporary.chmod(0o600)
-    temporary.replace(CONFIG_PATH)
-    CONFIG_PATH.chmod(0o600)
+    """Persist the token atomically without creating a readable temporary file."""
+    temporary: Path | None = None
+    try:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        # NamedTemporaryFile creates a unique file with private permissions
+        # before any token bytes are written, even with a permissive umask.
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=CONFIG_PATH.parent,
+            prefix=f".{CONFIG_PATH.name}.", suffix=".tmp", delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            json.dump({
+                "device_id": device_id,
+                "device_token": device_token,
+                "endpoint": endpoint,
+            }, handle, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(CONFIG_PATH)
+        temporary = None
+    except OSError as error:
+        raise BridgeError("Bridge pairing data could not be saved. Check the /data volume permissions.") from error
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                logging.warning("Could not remove the private temporary pairing file.")
 
 
 def clear_paired_device() -> None:
